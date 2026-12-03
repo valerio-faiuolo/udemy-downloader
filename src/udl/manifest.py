@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
+from .urls import build_lecture_url
 from .utils import iter_urls, sanitize_filename
 
 VIDEO_TYPES = {"video", "videomashup", "video_mashup"}
@@ -86,6 +88,17 @@ class Asset:
                 return url
         return None
 
+    @property
+    def video_key(self) -> str | None:
+        """Stable identity for a video asset, when Udemy exposes one."""
+        if self.id is not None:
+            return f"asset:{self.id}"
+        for candidate in (self.dash_url(), *iter_urls(self.stream_urls), *iter_urls(self.download_urls)):
+            normalized = _normalize_url(candidate)
+            if normalized:
+                return f"url:{normalized}"
+        return None
+
 
 @dataclass
 class Supplementary:
@@ -152,6 +165,9 @@ class Lecture:
     def is_drm(self) -> bool:
         return bool(self.asset and self.asset.is_drm)
 
+    @property
+    def video_key(self) -> str | None:
+        return self.asset.video_key if self.asset is not None else None
 
     def chapter_dirname(self) -> str:
         return f"{self.chapter_index:02d} - {sanitize_filename(self.chapter_title, fallback='Sezione')}"
@@ -183,7 +199,7 @@ class Lecture:
         return self.lecture_path(course_dir).with_name(f"{self.stem()} - files")
 
     def lecture_url(self, course_url: str) -> str:
-        return f"{course_url.rstrip('/')}/learn/lecture/{self.id}"
+        return build_lecture_url(course_url, self.id)
 
 
 @dataclass
@@ -239,6 +255,8 @@ class CourseManifest:
                             "title": lecture.title,
                             "kind": lecture.kind,
                             "asset_type": lecture.asset_type,
+                            "asset_id": lecture.asset.id if lecture.asset else None,
+                            "video_key": lecture.video_key,
                             "index": lecture.index,
                             "is_video": lecture.is_video,
                             "drm_hint": lecture.drm_hint,
@@ -307,6 +325,15 @@ def build_manifest(course: dict[str, Any], items: list[dict[str, Any]], source: 
         current.lectures.append(lecture)
 
     return manifest
+
+
+def _normalize_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    parts = urlsplit(url)
+    if not parts.scheme or not parts.netloc:
+        return None
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, "", ""))
 
 
 def _as_bool(value: Any) -> bool:

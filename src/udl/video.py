@@ -16,7 +16,8 @@ from .drm import DrmOptions, decrypt_lecture
 from .errors import AuthError
 from .manifest import Lecture
 from .paths import default_wvd
-from .utils import find_existing_video
+from .utils import find_existing_video, hardlink_or_copy
+from .video_index import VideoIndex
 
 _PERCENT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)%")
 
@@ -34,14 +35,17 @@ class VideoOptions:
     drm: bool = True
     wvd: Path | None = None
     keep_temp: bool = False
+    dedupe: str = "hardlink"  # hardlink | report | off
 
 
 @dataclass
 class VideoResult:
-    status: str  # downloaded | skipped | drm | decrypted | failed
+    status: str  # downloaded | skipped | drm | decrypted | duplicate | failed
     message: str = ""
     path: Path | None = None
     output: str = ""
+    canonical: Path | None = None
+    reason: str | None = None
 
 
 def format_selector(quality: str | None) -> str:
@@ -160,6 +164,54 @@ def run_command(
     return process.wait(), "\n".join(lines)
 
 
+def _finalize_result(
+    result: VideoResult,
+    lecture: Lecture,
+    options: VideoOptions,
+    index: VideoIndex | None,
+) -> VideoResult:
+    if (
+        index is None
+        or options.dedupe == "off"
+        or result.path is None
+        or not result.path.exists()
+        or result.status not in {"downloaded", "decrypted", "skipped"}
+    ):
+        return result
+
+    outcome = index.record(
+        result.path,
+        lecture_id=lecture.id,
+        video_key=lecture.video_key,
+        quality=options.quality,
+        link=options.dedupe == "hardlink",
+    )
+    if outcome.duplicate_of is not None and outcome.duplicate_of.resolve() != result.path.resolve():
+        return replace(
+            result,
+            status="duplicate",
+            canonical=outcome.duplicate_of,
+            message=f"stesso video di {outcome.duplicate_of.name}",
+            reason="sha256",
+        )
+    return result
+
+
+def _unlink_hardlinked(path: Path | None) -> None:
+    """Drop one hardlinked name before overwriting.
+
+    yt-dlp may write through the existing path. If that path shares an inode
+    with another lecture, rewriting it would corrupt every linked copy.
+    """
+    if path is None:
+        return
+    try:
+        if path.stat().st_nlink > 1:
+            path.unlink()
+    except OSError:
+        pass
+
+
 def download_lecture(
     lecture: Lecture,
     course_dir: Path,
@@ -168,11 +220,53 @@ def download_lecture(
     on_progress: Callable[[float], None] | None = None,
     api: UdemyAPI | None = None,
     session: UdemySession | None = None,
+    index: VideoIndex | None = None,
 ) -> VideoResult:
     expected = lecture.video_path(course_dir)
     existing = find_existing_video(expected)
+    if existing and options.overwrite:
+        _unlink_hardlinked(existing)
     if existing and not options.overwrite:
-        return VideoResult(status="skipped", path=existing, message="già presente")
+        return _finalize_result(
+            VideoResult(status="skipped", path=existing, message="già presente"),
+            lecture,
+            options,
+            index,
+        )
+
+    if index is not None and not options.overwrite and options.dedupe != "off":
+        prior = index.find_by_lecture(lecture.id)
+        if (
+            prior is not None
+            and prior.path.resolve() != expected.resolve()
+            and prior.quality in {None, options.quality}
+        ):
+            return VideoResult(
+                status="skipped",
+                path=prior.path,
+                message="già presente con nome precedente",
+            )
+        if options.dedupe == "hardlink" and lecture.video_key:
+            prior = index.find_by_key(lecture.video_key, options.quality)
+            if prior is not None and prior.path.resolve() != expected.resolve():
+                if hardlink_or_copy(prior.path, expected):
+                    index.record(
+                        expected,
+                        lecture_id=lecture.id,
+                        video_key=lecture.video_key,
+                        quality=options.quality,
+                        link=False,
+                    )
+                    path = expected
+                else:
+                    path = prior.path
+                return VideoResult(
+                    status="duplicate",
+                    message=f"stesso video di {prior.path.name}",
+                    path=path,
+                    canonical=prior.path,
+                    reason="video_key",
+                )
 
     if lecture.is_drm:
         if not options.drm:
@@ -206,7 +300,16 @@ def download_lecture(
                 ),
                 on_progress=on_progress,
             )
-            return VideoResult(status=drm_result.status, message=drm_result.message, path=drm_result.path)
+            return _finalize_result(
+                VideoResult(
+                    status=drm_result.status,
+                    message=drm_result.message,
+                    path=drm_result.path,
+                ),
+                lecture,
+                options,
+                index,
+            )
         if options.drm:
             return VideoResult(status="failed", message="sessione API mancante per il DRM")
 
@@ -240,7 +343,12 @@ def download_lecture(
                 message="yt-dlp è terminato senza produrre un file video",
                 output=output,
             )
-        return VideoResult(status="downloaded", path=found, output=output)
+        return _finalize_result(
+            VideoResult(status="downloaded", path=found, output=output),
+            lecture,
+            options,
+            index,
+        )
 
     if "drm protected" in lowered or "drm-protected" in lowered:
         return VideoResult(

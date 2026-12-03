@@ -145,6 +145,36 @@ def test_title_with_dots_keeps_full_name_for_output_paths(tmp_path: Path):
     assert article.article_path(tmp_path).name == "002 - 3.3.1 - Classi e range.html"
 
 
+def test_video_key_prefers_asset_id():
+    manifest = build_manifest(COURSE, ITEMS)
+    assert manifest.video_lectures[0].asset.id == 100
+    assert manifest.video_lectures[0].video_key == "asset:100"
+
+
+def test_video_key_falls_back_to_normalized_stream_url():
+    manifest = build_manifest(
+        COURSE,
+        [
+            {
+                "_class": "lecture",
+                "id": 40,
+                "title": "Video",
+                "asset": {
+                    "asset_type": "Video",
+                    "stream_urls": {
+                        "Video": [
+                            {
+                                "file": "https://CDN.example/video.mpd?token=secret",
+                            }
+                        ]
+                    },
+                },
+            }
+        ],
+    )
+    assert manifest.video_lectures[0].video_key == "url:https://cdn.example/video.mpd"
+
+
 def test_lesson_before_first_chapter_gets_implicit_chapter():
     manifest = build_manifest(
         COURSE,

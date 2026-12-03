@@ -20,6 +20,17 @@ def test_report_tracks_videos_resources_and_links(tmp_path):
     report = CourseReport(course_id=1, course_title="Course", course_url=COURSE["url"])
 
     report.add_video(lectures[0], VideoResult("drm", message="DRM"))
+    report.add_video(
+        lectures[0],
+        VideoResult(
+            "duplicate",
+            message="stesso video di a.mp4",
+            path=tmp_path / "b.mp4",
+            canonical=tmp_path / "a.mp4",
+            reason="sha256",
+        ),
+    )
+    report.add_duplicate_group(tmp_path / "c.mp4", [tmp_path / "d.mp4"], linked=False)
     report.add_resource(lectures[1], ResourceResult("article", "downloaded"))
     report.add_resource(lectures[1], ResourceResult("attachment", "failed", message="boom"))
     report.add_links(lectures[1], [("Docs", "https://example.com")])
@@ -29,6 +40,9 @@ def test_report_tracks_videos_resources_and_links(tmp_path):
 
     payload = json.loads((tmp_path / "_report.json").read_text())
     assert payload["videos"]["drm"] == 1
+    assert payload["videos"]["duplicate"] == 1
+    assert payload["duplicates"][0]["canonical"] == str(tmp_path / "a.mp4")
+    assert payload["duplicates"][1]["linked"] is False
     assert payload["resources"]["article"]["downloaded"] == 1
     assert payload["resources"]["attachment"]["failed"] == 1
     assert payload["drm_lectures"][0]["lecture_id"] == 10

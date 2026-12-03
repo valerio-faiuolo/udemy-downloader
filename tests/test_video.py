@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from udl.auth import AuthOptions
 from udl.manifest import build_manifest
+from udl.utils import same_inode
 from udl.video import VideoOptions, build_command, download_lecture, format_selector
+from udl.video_index import VideoIndex
 
 COURSE = {"id": 1, "title": "Course", "url": "https://www.udemy.com/course/test/"}
 ITEMS = [
@@ -39,7 +42,8 @@ def test_build_command_browser_cookies(tmp_path: Path):
     assert "--sub-langs" in cmd
     assert "en,it" in cmd
     assert "--write-subs" in cmd
-    assert "https://www.udemy.com/course/test/learn/lecture/10" in cmd
+    assert "https://www.udemy.com/test/learn/v4/t/lecture/10" in cmd
+    assert "https://www.udemy.com/course/test/learn/lecture/10" not in cmd
     # literal % in titles must be escaped for yt-dlp's output template
     output_index = cmd.index("-o") + 1
     assert "100%%" in cmd[output_index]
@@ -91,3 +95,161 @@ def test_download_lecture_skips_existing(tmp_path: Path, monkeypatch):
     result = download_lecture(lecture, tmp_path, VideoOptions(auth=AuthOptions(browser="brave")))
     assert result.status == "skipped"
     assert result.path == expected
+
+
+def test_download_overwrite_unlinks_hardlinked_video_first(tmp_path: Path, monkeypatch):
+    lecture = _lecture()
+    expected = lecture.video_path(tmp_path)
+    expected.parent.mkdir(parents=True)
+    expected.write_bytes(b"old video")
+    backup = expected.with_name("backup.mp4")
+    os.link(expected, backup)
+
+    def fake_run(cmd, on_progress=None):
+        assert not expected.exists()
+        expected.write_bytes(b"new video")
+        return 0, ""
+
+    monkeypatch.setattr("udl.video.run_command", fake_run)
+    options = VideoOptions(auth=AuthOptions(browser="brave"), overwrite=True)
+
+    result = download_lecture(lecture, tmp_path, options)
+
+    assert result.status == "downloaded"
+    assert result.path == expected
+    assert expected.read_bytes() == b"new video"
+    assert backup.read_bytes() == b"old video"
+    assert not same_inode(expected, backup)
+
+
+def _two_video_lectures(*, same_asset: bool):
+    first_asset = {"id": 100, "asset_type": "Video"}
+    second_asset = {"id": 100 if same_asset else 101, "asset_type": "Video"}
+    items = [
+        {"_class": "chapter", "id": 1, "title": "Section"},
+        {"_class": "lecture", "id": 10, "title": "First", "asset": first_asset},
+        {"_class": "lecture", "id": 11, "title": "Second", "asset": second_asset},
+    ]
+    return build_manifest(COURSE, items).video_lectures
+
+
+def test_download_skip_duplicate_asset_key_without_network(tmp_path: Path, monkeypatch):
+    first, second = _two_video_lectures(same_asset=True)
+    first_path = first.video_path(tmp_path)
+    first_path.parent.mkdir(parents=True)
+    first_path.write_bytes(b"same video")
+
+    index = VideoIndex(tmp_path)
+    index.record(first_path, lecture_id=first.id, video_key=first.video_key, quality="1080")
+    monkeypatch.setattr(
+        "udl.video.run_command",
+        lambda cmd, on_progress=None: (_ for _ in ()).throw(AssertionError("must not run")),
+    )
+
+    result = download_lecture(
+        second,
+        tmp_path,
+        VideoOptions(auth=AuthOptions(browser="brave"), quality="1080"),
+        index=index,
+    )
+
+    expected = second.video_path(tmp_path)
+    assert result.status == "duplicate"
+    assert result.path == expected
+    assert same_inode(first_path, expected)
+
+
+def test_download_skip_lecture_id_after_title_change(tmp_path: Path, monkeypatch):
+    lecture = build_manifest(
+        COURSE,
+        [
+            {"_class": "chapter", "id": 1, "title": "Section"},
+            {"_class": "lecture", "id": 10, "title": "Old title", "asset": {"id": 100, "asset_type": "Video"}},
+        ],
+    ).video_lectures[0]
+    old_path = lecture.video_path(tmp_path)
+    old_path.parent.mkdir(parents=True)
+    old_path.write_bytes(b"video")
+
+    index = VideoIndex(tmp_path)
+    index.record(old_path, lecture_id=10, video_key="asset:100", quality="1080")
+
+    renamed = build_manifest(
+        COURSE,
+        [
+            {"_class": "chapter", "id": 1, "title": "Section"},
+            {"_class": "lecture", "id": 10, "title": "New title", "asset": {"id": 100, "asset_type": "Video"}},
+        ],
+    ).video_lectures[0]
+    monkeypatch.setattr(
+        "udl.video.run_command",
+        lambda cmd, on_progress=None: (_ for _ in ()).throw(AssertionError("must not run")),
+    )
+
+    result = download_lecture(
+        renamed,
+        tmp_path,
+        VideoOptions(auth=AuthOptions(browser="brave")),
+        index=index,
+    )
+
+    assert result.status == "skipped"
+    assert result.path == old_path
+
+
+def test_download_detects_hash_duplicate_after_download(tmp_path: Path, monkeypatch):
+    first, second = _two_video_lectures(same_asset=False)
+    first_path = first.video_path(tmp_path)
+    first_path.parent.mkdir(parents=True)
+    first_path.write_bytes(b"same video")
+
+    index = VideoIndex(tmp_path)
+    index.record(first_path, lecture_id=first.id, video_key=first.video_key, quality="1080")
+    expected = second.video_path(tmp_path)
+
+    def fake_run(cmd, on_progress=None):
+        expected.write_bytes(b"same video")
+        return 0, ""
+
+    monkeypatch.setattr("udl.video.run_command", fake_run)
+
+    result = download_lecture(
+        second,
+        tmp_path,
+        VideoOptions(auth=AuthOptions(browser="brave"), quality="1080"),
+        index=index,
+    )
+
+    assert result.status == "duplicate"
+    assert result.canonical == first_path
+    assert result.path == expected
+    assert same_inode(first_path, expected)
+    assert index.find_by_path(expected).sha256 == index.find_by_path(first_path).sha256
+
+
+def test_download_report_policy_keeps_separate_copy(tmp_path: Path, monkeypatch):
+    first, second = _two_video_lectures(same_asset=False)
+    first_path = first.video_path(tmp_path)
+    first_path.parent.mkdir(parents=True)
+    first_path.write_bytes(b"same video")
+
+    index = VideoIndex(tmp_path)
+    index.record(first_path, lecture_id=first.id, video_key=first.video_key, quality="1080")
+    expected = second.video_path(tmp_path)
+
+    def fake_run(cmd, on_progress=None):
+        expected.write_bytes(b"same video")
+        return 0, ""
+
+    monkeypatch.setattr("udl.video.run_command", fake_run)
+
+    result = download_lecture(
+        second,
+        tmp_path,
+        VideoOptions(auth=AuthOptions(browser="brave"), quality="1080", dedupe="report"),
+        index=index,
+    )
+
+    assert result.status == "duplicate"
+    assert result.canonical == first_path
+    assert not same_inode(first_path, expected)

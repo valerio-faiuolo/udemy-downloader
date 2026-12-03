@@ -20,7 +20,7 @@ CURRICULUM_FIELDS = {
     "fields[quiz]": "title,object_index,sort_order",
     "fields[practice]": "title,object_index,sort_order",
     "fields[asset]": (
-        "asset_type,title,body,filename,download_urls,external_url,"
+        "id,asset_type,title,body,filename,download_urls,external_url,"
         "stream_urls,captions,media_license_token,media_sources"
     ),
 }

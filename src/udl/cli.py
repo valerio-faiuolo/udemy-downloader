@@ -25,13 +25,14 @@ from .paths import default_wvd
 from .report import CourseReport
 from .setup_drm import setup as run_setup
 from .urls import CourseRef, parse_course_url
-from .utils import sanitize_filename
+from .utils import human_size, sanitize_filename
 from .video import (
     VideoOptions,
     download_lecture,
     impersonate_targets,
     ytdlp_version,
 )
+from .video_index import VideoIndex, apply_hardlinks, scan_duplicate_groups
 
 app = typer.Typer(
     add_completion=False,
@@ -349,8 +350,16 @@ def course_command(
     include_unpublished: bool = typer.Option(False, "--include-unpublished"),
     fragments: int = typer.Option(8, "--fragments", help="Frammenti HLS in parallelo"),
     impersonate: str = typer.Option("chrome", "--impersonate", help="Target curl_cffi (chrome, firefox, none)"),
+    dedupe: str = typer.Option(
+        "hardlink",
+        "--dedupe",
+        help="Duplicati video: hardlink (default), report oppure off",
+    ),
 ) -> None:
     """Scarica un intero corso, inclusi i video DRM Widevine."""
+    dedupe = dedupe.lower()
+    if dedupe not in {"hardlink", "report", "off"}:
+        raise typer.BadParameter("usa hardlink, report oppure off", param_hint="--dedupe")
     ref = parse_course_url(url)
     auth = _auth_options(browser, profile, cookies)
     session = None
@@ -384,6 +393,28 @@ def course_command(
             course_title=manifest.title,
             course_url=ref.url,
         )
+        index: VideoIndex | None = None
+        if dedupe != "off" and videos:
+            index = VideoIndex(course_dir)
+            if not index.loaded:
+                backfilled = index.backfill(
+                    manifest.video_lectures,
+                    link=dedupe == "hardlink",
+                )
+                for group in backfilled:
+                    report.add_duplicate_group(
+                        group.canonical,
+                        group.duplicates,
+                        linked=group.linked,
+                    )
+                if backfilled:
+                    total = sum(len(group.duplicates) for group in backfilled)
+                    action = "collegati" if dedupe == "hardlink" else "rilevati"
+                    console.print(
+                        f"[yellow]{len(backfilled)} gruppi di video duplicati, "
+                        f"{total} file {action}[/]"
+                    )
+
         video_options = VideoOptions(
             auth=auth,
             quality=quality,
@@ -395,6 +426,7 @@ def course_command(
             drm=drm,
             wvd=wvd.expanduser() if wvd else None,
             keep_temp=keep_temp,
+            dedupe=dedupe,
         )
         resource_options = ResourceOptions(
             overwrite=overwrite,
@@ -424,7 +456,12 @@ def course_command(
 
             if lecture.is_video and videos:
                 result = _download_video_with_progress(
-                    lecture, course_dir, video_options, api=api, session=session
+                    lecture,
+                    course_dir,
+                    video_options,
+                    api=api,
+                    session=session,
+                    index=index,
                 )
                 report.add_video(lecture, result)
                 _print_video_result(result)
@@ -464,6 +501,7 @@ def _download_video_with_progress(
     *,
     api: UdemyAPI,
     session: UdemySession,
+    index: VideoIndex | None = None,
 ):
     progress = Progress(
         SpinnerColumn(),
@@ -482,6 +520,7 @@ def _download_video_with_progress(
             on_progress=lambda value: progress.update(task, completed=value),
             api=api,
             session=session,
+            index=index,
         )
         progress.update(task, completed=100 if result.status in {"downloaded", "skipped"} else 0)
     return result
@@ -494,6 +533,9 @@ def _print_video_result(result) -> None:
         console.print(f"    [green]DRM decifrato[/] {result.path.name if result.path else ''}")
     elif result.status == "skipped":
         console.print("    [dim]già presente[/]")
+    elif result.status == "duplicate":
+        canonical = f" → {result.canonical.name}" if result.canonical else ""
+        console.print(f"    [yellow]DUPLICATO[/] hardlink{canonical}")
     elif result.status == "drm":
         console.print(f"    [yellow]DRM[/] {result.message or 'video protetto, saltato'}")
     else:
@@ -515,6 +557,12 @@ def _print_summary(report: CourseReport) -> None:
                 table.add_row(kind, status, str(count))
     console.print(table)
 
+    if report.duplicates:
+        console.print(
+            f"[yellow]{len(report.duplicates)} voci duplicate rilevate[/] "
+            "(dettagli in _report.json)"
+        )
+
     if report.drm_decrypted:
         console.print(f"[green]{len(report.drm_decrypted)} video DRM decifrati.[/]")
     if report.drm_lectures:
@@ -528,6 +576,53 @@ def _print_summary(report: CourseReport) -> None:
 
     if report.failed:
         console.print(f"[red]{len(report.failed)} errori.[/] Dettagli in _report.json.")
+
+
+# ------------------------------------------------------------ verify duplicates
+
+
+@app.command("verify-duplicates")
+def verify_duplicates_command(
+    course_dir: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        resolve_path=True,
+        help="Cartella di un corso già scaricato",
+    ),
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="Sostituisci ogni duplicato con un hardlink al primo file",
+    ),
+) -> None:
+    """Trova video identici con nomi diversi confrontando dimensione e SHA-256."""
+    groups = scan_duplicate_groups(course_dir)
+    if not groups:
+        console.print("[green]Nessun video duplicato trovato.[/]")
+        return
+
+    table = Table(title="Video duplicati", show_header=True)
+    table.add_column("Gruppo", style="cyan", no_wrap=True)
+    table.add_column("Dimensione", justify="right", no_wrap=True)
+    table.add_column("File")
+    for index, group in enumerate(groups, start=1):
+        files = "\n".join(_display_path(path, course_dir) for path in group.paths)
+        table.add_row(str(index), human_size(group.size), files)
+    console.print(table)
+
+    if apply:
+        linked = apply_hardlinks(groups)
+        console.print(f"[green]{linked} file collegati con hardlink.[/]")
+    else:
+        console.print("[dim]Usa --apply per sostituire i duplicati con hardlink.[/]")
+
+
+def _display_path(path: Path, root: Path) -> str:
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
 
 
 # ----------------------------------------------------------------------- main

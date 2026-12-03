@@ -157,6 +157,12 @@ uv run udl course "https://..."
 # riscarica tutto
 uv run udl course "https://..." --overwrite
 
+# solo rileva i duplicati, senza creare hardlink
+uv run udl course "https://..." --dedupe report
+
+# disabilita il rilevamento duplicati
+uv run udl course "https://..." --dedupe off
+
 # prova rapida su poche lezioni
 uv run udl course "https://..." --limit 5
 
@@ -172,6 +178,18 @@ uv run udl course "https://..." --wvd ~/device.wvd
 # conserva le tracce cifrate/decifrate temporanee per il debug
 uv run udl course "https://..." --keep-temp
 ```
+
+### Verifica duplicati
+
+```bash
+uv run udl verify-duplicates "downloads/Nome del corso"
+uv run udl verify-duplicates "downloads/Nome del corso" --apply
+```
+
+Il comando confronta dimensione e SHA-256 di tutti i video nella cartella. Senza
+`--apply` mostra solo i gruppi di file identici; con `--apply` sostituisce ogni
+duplicato con un hardlink al primo file del gruppo. I nomi restano tutti
+presenti, ma occupano spazio una sola volta.
 
 ### Opzioni principali
 
@@ -189,6 +207,7 @@ uv run udl course "https://..." --keep-temp
 | `--videos/--no-videos` | video | Abilita/disabilita i video |
 | `--resources/--no-resources` | risorse | Articoli, allegati, link, quiz e sottotitoli API |
 | `--overwrite` | off | Riscarica file esistenti |
+| `--dedupe` | `hardlink` | Duplicati video: `hardlink` (un solo file fisico, tutti i nomi), `report` (solo segnalazione) o `off` |
 | `--limit N` | — | Processa solo i primi N elementi |
 | `--dry-run` | off | Mostra il piano senza scrivere |
 | `--refresh` | off | Ignora la cache del curriculum |
@@ -216,6 +235,7 @@ downloads/
     │   └── 004 - Link - links.txt
     ├── _manifest.json
     ├── _report.json
+    ├── _videos.json
     └── links.md
 ```
 
@@ -223,6 +243,17 @@ I nomi vengono sanitizzati per Linux, macOS e Windows (inclusi i nomi riservati
 come `CON` e `LPT1`). I punti interni al titolo vengono conservati: `0.1 - Titolo`
 diventa `001 - 0.1 - Titolo.mp4`, non `001 - 0.mp4`. I file già presenti vengono
 saltati, salvo `--overwrite`.
+
+### Duplicati video
+
+Udemy può riutilizzare lo stesso asset in più lezioni e un titolo modificato può
+creare un secondo nome per un video già scaricato. `udl` mantiene
+`_videos.json` con identità e SHA-256 di ogni file e, con `--dedupe hardlink`
+(default), tratta i duplicati come hardlink: ogni lezione conserva il proprio
+nome, ma i byte sono condivisi. Il primo avvio in una cartella senza indice
+effettua il backfill dei video esistenti. Attenzione: modificare un file
+collegato modifica tutte le sue copie; eliminarlo è invece sicuro. Usa
+`--dedupe report` per non toccare i file e `--dedupe off` per disattivare tutto.
 
 ## Formati e rilevamento DRM
 
@@ -254,10 +285,11 @@ e serve un device diverso. Non condividere il tuo WVD.
 
 `_report.json` contiene:
 
-- conteggi per video (`downloaded`, `decrypted`, `skipped`, `drm`, `failed`);
+- conteggi per video (`downloaded`, `decrypted`, `skipped`, `duplicate`, `drm`, `failed`);
 - conteggi per tipo di risorsa;
 - elenco dei video DRM non scaricati con sezione, titolo e URL;
 - elenco dei video DRM decifrati con il percorso del file;
+- elenco dei duplicati con file canonico, copie e motivo (`video_key` o `sha256`);
 - elenco degli errori;
 - tutti i link esterni.
 

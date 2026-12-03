@@ -25,11 +25,19 @@ class CourseReport:
     started_at: str = field(default_factory=_now)
     finished_at: str | None = None
     videos: dict[str, int] = field(
-        default_factory=lambda: {"downloaded": 0, "decrypted": 0, "skipped": 0, "drm": 0, "failed": 0}
+        default_factory=lambda: {
+            "downloaded": 0,
+            "decrypted": 0,
+            "skipped": 0,
+            "duplicate": 0,
+            "drm": 0,
+            "failed": 0,
+        }
     )
     resources: dict[str, dict[str, int]] = field(default_factory=dict)
     drm_lectures: list[dict[str, Any]] = field(default_factory=list)
     drm_decrypted: list[dict[str, Any]] = field(default_factory=list)
+    duplicates: list[dict[str, Any]] = field(default_factory=list)
     failed: list[dict[str, Any]] = field(default_factory=list)
     links: list[dict[str, str]] = field(default_factory=list)
 
@@ -55,6 +63,18 @@ class CourseReport:
                     "path": str(result.path) if result.path else None,
                 }
             )
+        elif status == "duplicate":
+            self.duplicates.append(
+                {
+                    "chapter": lecture.chapter_title,
+                    "title": lecture.title,
+                    "lecture_id": lecture.id,
+                    "path": str(result.path) if result.path else None,
+                    "canonical": str(result.canonical) if result.canonical else None,
+                    "message": result.message,
+                    "reason": result.reason or "sha256",
+                }
+            )
         elif status == "failed":
             self.failed.append(
                 {
@@ -65,6 +85,25 @@ class CourseReport:
                     "message": result.message,
                 }
             )
+
+    def add_duplicate_group(
+        self,
+        canonical: Path | str,
+        duplicates: list[Path | str],
+        *,
+        reason: str = "sha256",
+        linked: bool = True,
+    ) -> None:
+        if not duplicates:
+            return
+        self.duplicates.append(
+            {
+                "canonical": str(canonical),
+                "duplicates": [str(path) for path in duplicates],
+                "reason": reason,
+                "linked": linked,
+            }
+        )
 
     def add_resource(self, lecture: Lecture, result: ResourceResult) -> None:
         kind = result.kind or "resource"
@@ -109,6 +148,7 @@ class CourseReport:
             "resources": self.resources,
             "drm_lectures": self.drm_lectures,
             "drm_decrypted": self.drm_decrypted,
+            "duplicates": self.duplicates,
             "failed": self.failed,
             "links": self.links,
         }

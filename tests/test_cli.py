@@ -5,12 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
+from typer.testing import CliRunner
 
 from udl.api import Curriculum
 from udl.auth import AuthOptions
-from udl.cli import _cache_usable, _load_course, _print_manifest
+from udl.cli import _cache_usable, _load_course, _print_manifest, app
 from udl.manifest import build_manifest
 from udl.urls import parse_course_url
+from udl.utils import same_inode
 
 COURSE = {
     "id": 42,
@@ -92,3 +94,25 @@ def test_print_manifest_keeps_all_columns_at_80_columns(monkeypatch):
     assert "Long" in output
     assert "visible" in output
     assert "+1" in output
+
+
+def test_verify_duplicates_reports_and_hardlinks(tmp_path, monkeypatch):
+    buffer = io.StringIO()
+    test_console = Console(file=buffer, width=100, force_terminal=False, color_system=None)
+    monkeypatch.setattr("udl.cli.console", test_console)
+
+    first = tmp_path / "first.mp4"
+    second = tmp_path / "second.mp4"
+    first.write_bytes(b"same video")
+    second.write_bytes(b"same video")
+
+    runner = CliRunner()
+    result = runner.invoke(app, ["verify-duplicates", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "Video duplicati" in buffer.getvalue()
+    assert "first.mp4" in buffer.getvalue()
+    assert not same_inode(first, second)
+
+    result = runner.invoke(app, ["verify-duplicates", str(tmp_path), "--apply"])
+    assert result.exit_code == 0
+    assert same_inode(first, second)
